@@ -1,0 +1,337 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Globalization;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Codex Paper")]
+[assembly: AssemblyDescription("Local wallpaper layer for the Windows Codex app")]
+[assembly: AssemblyVersion("2.3.0.0")]
+namespace CodexPaper {
+internal sealed class Panel {
+    internal readonly Window Ui;
+    readonly List<Paper> personal, presets;
+    readonly ListBox library;
+    readonly Slider level;
+    readonly TextBlock status;
+    readonly MediaElement motion;
+    readonly PaperView sample=new PaperView(true);
+    readonly Grid stage,preview;
+    readonly CheckBox hideDrag;
+    readonly DispatcherTimer clock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(220)};
+    readonly DispatcherTimer previewTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(330)};
+    readonly LayoutOptions choice=new LayoutOptions();
+    Point last;
+    bool panning;
+    IntPtr previewTarget;
+    int winW,winH;
+    string recent,localImage;
+    LayoutOptions prior;
+    internal Playback Active;
+    bool showOriginal,clean,persist,done;
+    readonly string prefs=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"CodexPaper.local.txt");
+    T Find<T>(string key) where T:class {return Ui.FindName(key) as T;}
+    Button Btn(string id){return Find<Button>(id);}
+    TextBlock Txt(string id){return Find<TextBlock>(id);}
+    Paper Selected{get{return library.SelectedItem as Paper;}}
+    int Intensity{get{return (int)Math.Round(level.Value);}}
+    internal Panel(bool localSettings){
+        persist=localSettings;
+        using (Stream data=Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
+            Ui=(Window)XamlReader.Load(data);
+        Ui.SourceInitialized+=delegate{int d=1;Win.DwmSetWindowAttribute(new WindowInteropHelper(Ui).Handle,20,ref d,4);};
+        Ui.Closed+=delegate{Shutdown();};
+        Ui.StateChanged+=delegate{if(Ui.WindowState==WindowState.Minimized)motion.Pause();else if(Ui.IsActive&&motion.Source!=null)motion.Play();};
+        Ui.Deactivated+=delegate{if(motion.Source!=null)motion.Pause();};
+        Ui.Activated+=delegate{if(motion.Source!=null)motion.Play();};
+        Ui.PreviewDragOver+=delegate(object o,DragEventArgs e){e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;};
+        Ui.Drop+=delegate(object o,DragEventArgs e){var files=e.Data.GetData(DataFormats.FileDrop) as string[];if(files!=null&&files.Length>0)Import(files[0]);};
+        library=Find<ListBox>("Library");level=Find<Slider>("Level");status=Txt("Status");
+        motion=sample.Movie;
+        Find<Grid>("PictureHost").Children.Add(sample);
+        stage=Find<Grid>("Stage");preview=Find<Grid>("Preview");hideDrag=Find<CheckBox>("HideDrag");
+        preview.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
+            if(Selected==null||Selected.Scene||sample.SourceH<=0)return;
+            if(showOriginal){
+                SetFocus(e.GetPosition(preview));
+                e.Handled=true;return;
+            }
+            last=e.GetPosition(preview);panning=preview.CaptureMouse();
+        };
+        preview.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){
+            if(Selected==null||Selected.Scene||showOriginal||choice.Mode!=Framing.Auto)return;
+            AdjustZoom(e.Delta>0?.05:-.05);
+            e.Handled=true;
+        };
+        preview.MouseMove+=delegate(object sender,MouseEventArgs e){
+            if(!panning||e.LeftButton!=MouseButtonState.Pressed)return;
+            Point at=e.GetPosition(preview);
+            double w=sample.ActualWidth,h=sample.ActualHeight;
+            var box=choice.Frame(w,h,sample.SourceW,sample.SourceH);
+            if(choice.Pan(at.X-last.X,at.Y-last.Y,box,w,h))Reframe();
+            last=at;
+        };
+        preview.MouseLeftButtonUp+=delegate{if(panning){panning=false;preview.ReleaseMouseCapture();PaintPreview();}};
+        preview.LostMouseCapture+=delegate{panning=false;};
+        stage.SizeChanged+=delegate{ResizePreview();};
+        Ui.Loaded+=delegate{RefreshBounds();previewTimer.Start();};
+        previewTimer.Tick+=delegate{if(Ui.IsActive&&Ui.WindowState!=WindowState.Minimized)RefreshBounds();};
+        Btn("Adaptive").Click+=delegate{Mode(Framing.Auto);};
+        Btn("Fit").Click+=delegate{Mode(Framing.Fit);};
+        Btn("Cover").Click+=delegate{Mode(Framing.Cover);};
+        Btn("Soft").Click+=delegate{Mode(Framing.Soft);};
+        Btn("Reset").Click+=delegate{Mode(choice.Mode);};
+        hideDrag.Click+=delegate{if(Active!=null)Active.HideOnDrag=hideDrag.IsChecked==true;};
+        motion.MediaEnded+=delegate{motion.Position=TimeSpan.Zero;if(Ui.IsActive)motion.Play();};
+        motion.MediaFailed+=delegate{Txt("Detail").Text="视频预览失败，请选用 H.264 编码的 MP4。";};
+        personal=localSettings?Paper.Scan(false):new List<Paper>();presets=Paper.Scan(true);
+        library.SelectionChanged+=delegate{Preview();};
+        library.MouseDoubleClick+=delegate(object sender,MouseButtonEventArgs e){
+            if(ItemsControl.ContainerFromElement(library,e.OriginalSource as DependencyObject)!=null)Apply();
+        };
+        level.ValueChanged+=delegate{
+            PaintPreview();
+            if(Active!=null)try{Active.SetIntensity(Intensity);}catch(Exception ex){Fail(ex);}
+        };
+        Btn("Reveal").Click+=delegate{showOriginal=!showOriginal;PaintPreview();};
+        Btn("Clean").Click+=delegate{if(showOriginal)showOriginal=false;clean=!clean;PaintPreview();};
+        Btn("Mine").Click+=delegate{Page(false,null);};
+        Btn("BuiltIn").Click+=delegate{Page(true,null);};
+        Btn("Apply").Click+=delegate{Apply();};
+        Btn("Import").Click+=delegate{
+            OpenFileDialog select=new OpenFileDialog{Title="选择壁纸文件",CheckFileExists=true,Multiselect=false,
+                Filter="图片、视频和 Wallpaper Engine 场景|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.m4v;*.wmv;project.json;scene.pkg|图片|*.jpg;*.jpeg;*.png;*.bmp|视频|*.mp4;*.m4v;*.wmv|Wallpaper Engine 项目|project.json;scene.pkg"};
+            if(select.ShowDialog(Ui)==true)Import(select.FileName);
+        };
+        Btn("Stop").Click+=delegate{Stop();Tell("已移除壁纸");};
+        clock.Tick+=delegate{Tick();};
+        Ui.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
+            if(e.Key==Key.Escape && Active!=null){Stop();Tell("已移除壁纸");e.Handled=true;}
+        };
+        Paper saved=null;
+        if(persist && File.Exists(prefs))try{
+            string[] lines=File.ReadAllLines(prefs);
+            int a;if(lines.Length>=1&&Int32.TryParse(lines[0],out a))level.Value=Math.Min(38,Math.Max(3,a));
+            if(lines.Length>=2){
+                saved=personal.Concat(presets).FirstOrDefault(t=>t.Source.Equals(lines[1],StringComparison.OrdinalIgnoreCase));
+                if(saved==null){saved=Paper.Open(lines[1],"本地");personal.Insert(0,saved);}
+                if(!saved.Video&&!saved.Scene)localImage=saved.Source;
+                else if(lines.Length>=7&&!String.IsNullOrWhiteSpace(lines[6]))try{
+                    var lastImage=Paper.Open(lines[6],"本地");
+                    if(!lastImage.Video&&!lastImage.Scene){
+                        localImage=lastImage.Source;
+                        personal.Insert(0,lastImage);
+                    }
+                }catch{}
+                int mode;
+                if(lines.Length>=6&&int.TryParse(lines[2],out mode)&&mode>=0&&mode<=3){
+                    recent=saved.Source;
+                    prior=new LayoutOptions{Mode=(Framing)mode,X=ReadAnchor(lines[3]),Y=ReadAnchor(lines[4])};
+                    double z;
+                    if(lines.Length>=8&&double.TryParse(lines[7],NumberStyles.Float,CultureInfo.InvariantCulture,out z)&&z>=1&&z<=1.8)prior.Zoom=z;
+                    else if(prior.Mode==Framing.Auto)prior.Reset();
+                    hideDrag.IsChecked=lines[5]=="1";
+                }
+            }
+        }catch{}
+        Page(saved==null?personal.Count==0:presets.Contains(saved),saved);
+        Tell("未应用   ·   选择壁纸后可预览");
+    }
+    void Page(bool preset,Paper select){
+        var papers=preset?presets:personal;
+        library.ItemsSource=null;library.ItemsSource=papers;
+        foreach(string id in new[]{"Mine","BuiltIn"}){
+            bool chosen=(id=="BuiltIn")==preset;
+            Btn(id).Background=chosen?(Brush)Ui.Resources["Mint"]:new SolidColorBrush(Color.FromRgb(35,42,54));
+            Btn(id).Foreground=chosen?new SolidColorBrush(Color.FromRgb(11,47,42)):Brushes.White;
+        }
+        Txt("Empty").Visibility=papers.Count>0?Visibility.Collapsed:Visibility.Visible;
+        library.SelectedItem=select??(preset?papers.FirstOrDefault(t=>t.Title=="Deep Space"):null)??papers.FirstOrDefault();
+        if(Selected!=null)library.ScrollIntoView(Selected);
+        Preview();
+    }
+    internal void Import(string path){
+        try{
+            if(Directory.Exists(path))path=Path.Combine(path,"project.json");
+            var it=Paper.Open(path,"本地");
+            personal.RemoveAll(p=>p.Source.Equals(it.Source,StringComparison.OrdinalIgnoreCase));
+            personal.Insert(0,it);Page(false,it);
+            if(Active==null)Tell("已载入   ·   点击应用即可显示");
+        }catch(Exception e){Tell(e is IOException?e.Message:"文件无法打开，请检查项目格式。",true);}
+    }
+    static double ReadAnchor(string s){
+        double n;
+        return Double.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out n)&&n>=0&&n<=1?n:-1;
+    }
+    void RefreshBounds(){
+        IntPtr h=Active!=null?Active.Status.Target:previewTarget;
+        if(!Win.Visible(h)){h=Win.Target();previewTarget=h;}
+        var r=Win.DesignBounds(h);
+        if(r.W>0&&r.H>0){winW=r.W;winH=r.H;}
+        ResizePreview();
+    }
+    void ResizePreview(){
+        double w=stage.ActualWidth,h=stage.ActualHeight;
+        if(w<1||h<1)return;
+        double aspect=winH>0?(double)winW/winH:16.0/9;
+        if(showOriginal&&sample.SourceH>0)aspect=sample.SourceW/sample.SourceH;
+        preview.Width=Math.Min(w,h*aspect);preview.Height=Math.Min(h,w/aspect);
+        string size=winH>0?winW+" × "+winH:"未检测到窗口";
+        bool canPin=Selected!=null&&!Selected.Scene;
+        Txt("Dims").Text=showOriginal?"点击原图选择焦点":"Codex   "+size+(!canPin?"":choice.Mode==Framing.Auto?"   ·   缩放 "+Math.Round(100*choice.Zoom)+"%":"   ·   拖动预览调整位置");
+        Find<Canvas>("PinLayer").Visibility=showOriginal&&canPin?Visibility.Visible:Visibility.Collapsed;
+        if(showOriginal&&canPin&&sample.SourceH>0){
+            Point pin=choice.Mode==Framing.Auto?choice.Focus(sample.SourceW/sample.SourceH):new Point(.5,.5);
+            var marker=Find<Grid>("Pin");
+            Canvas.SetLeft(marker,preview.Width*pin.X-10);
+            Canvas.SetTop(marker,preview.Height*pin.Y-10);
+        }
+    }
+    internal void SetFocus(Point p){
+        if(sample.SourceW<=0||sample.SourceH<=0||preview.ActualWidth<1||preview.ActualHeight<1)return;
+        choice.Mode=Framing.Auto;
+        choice.X=Math.Min(1,Math.Max(0,p.X/preview.ActualWidth));
+        choice.Y=Math.Min(1,Math.Max(0,p.Y/preview.ActualHeight));
+        showOriginal=false;PaintPreview();Reframe();
+    }
+    internal void AdjustZoom(double by){
+        choice.Zoom=Math.Max(1,Math.Min(1.8,Math.Round(choice.Zoom+by,2)));
+        PaintPreview();Reframe();
+    }
+    void Mode(Framing m){choice.Mode=m;choice.Reset();showOriginal=false;PaintPreview();Reframe();}
+    void Reframe(){
+        sample.Configure(showOriginal?new LayoutOptions{Mode=Framing.Fit}:choice);
+        if(Active!=null&&Selected!=null&&Active.Item.Source==Selected.Source)Active.Layout(choice);
+    }
+    void Preview(){
+        motion.Close();motion.Source=null;sample.SetImage(null);showOriginal=false;clean=false;
+        var it=Selected;
+        var opt=it!=null&&Active!=null&&Active.Item.Source==it.Source?Active.Options:
+            (it!=null&&it.Source==recent?prior:null);
+        choice.Reset();choice.Mode=Framing.Auto;
+        if(opt!=null){choice.Mode=opt.Mode;choice.X=opt.X;choice.Y=opt.Y;choice.Zoom=opt.Zoom;}
+        Find<System.Windows.Controls.Primitives.UniformGrid>("ModeBar").IsEnabled=it!=null&&!it.Scene;
+        Btn("Apply").IsEnabled=Btn("Clean").IsEnabled=it!=null;
+        Btn("Reveal").IsEnabled=it!=null&&!it.Scene;
+        Txt("Caption").Text=it==null?"请选择壁纸":it.Title;
+        Txt("Caption").ToolTip=it==null?null:it.Source;
+        if(it!=null)try{
+            if(it.Video){sample.SetVideo(it.Media);if(!Ui.IsActive)motion.Pause();}
+            else if(!String.IsNullOrEmpty(it.Preview))sample.SetImage(Paper.Picture(it.Preview,1080));
+        }catch{Txt("Detail").Text="无法读取预览，请检查源文件。";}
+        PaintPreview();
+    }
+    void PaintPreview(){
+        Txt("Percent").Text=Intensity+"%";
+        Btn("Reveal").Content=showOriginal?"返回":"原图定焦";
+        Btn("Clean").Content=clean?"阅读预览":"查看取景";
+        sample.Opacity=showOriginal||clean?1:Intensity/100.0;
+        Find<Viewbox>("Mock").Visibility=showOriginal||clean?Visibility.Collapsed:Visibility.Visible;
+        for(int i=0;i<4;i++){
+            Button b=Btn(new[]{"Adaptive","Fit","Cover","Soft"}[i]);
+            bool active=Selected!=null&&!Selected.Scene&&(int)choice.Mode==i;
+            b.Background=active?(Brush)Ui.Resources["Mint"]:new SolidColorBrush(Color.FromRgb(41,49,63));
+            b.Foreground=active?new SolidColorBrush(Color.FromRgb(11,47,42)):Brushes.White;
+        }
+        var it=Selected;
+        Txt("Detail").Text=it==null?"拖入图片、视频或场景项目即可预览。":
+            it.Scene?"场景由 Wallpaper Engine 自行取景，预览仅显示封面。":
+            showOriginal?"点一下想保留的位置，例如人物的眼睛。窗口改变时会自动重新取景。":
+            choice.Mode==Framing.Cover?"铺满窗口，超出部分会被裁切。拖动预览选择要保留的区域。":
+            choice.Mode==Framing.Fit?"等比显示完整画面，留白处保留 Codex 原色。":
+            choice.Mode==Framing.Soft?"保留完整画面。宽屏中的竖图自动靠右，静态图边缘柔和过渡。":
+            "拖动预览平移，滚轮缩放。点「原图定焦」可指定要保留的主体。";
+        preview.Cursor=it==null||it.Scene?Cursors.Arrow:showOriginal?Cursors.Cross:Cursors.SizeAll;
+        sample.Configure(showOriginal?new LayoutOptions{Mode=Framing.Fit}:choice);
+        ResizePreview();
+    }
+    void Tell(string text,bool error=false){
+        if(status.Text==text)return;
+        status.Text=text;status.ToolTip=text;
+        status.Foreground=error?new SolidColorBrush(Color.FromRgb(255,181,142)):(Brush)Ui.Resources["Mint"];
+    }
+    void Save(){
+        if(Active==null)return;
+        recent=Active.Item.Source;prior=Active.Options.Copy();
+        if(!Active.Item.Video&&!Active.Item.Scene)localImage=recent;
+        if(persist)try{File.WriteAllLines(prefs,new[]{Intensity.ToString(),recent,((int)prior.Mode).ToString(),
+            prior.X.ToString("R",CultureInfo.InvariantCulture),prior.Y.ToString("R",CultureInfo.InvariantCulture),
+            hideDrag.IsChecked==true?"1":"0",localImage??"",prior.Zoom.ToString("R",CultureInfo.InvariantCulture)},Encoding.UTF8);}catch{}
+    }
+    internal void Resume(){
+        try{
+            var saved=File.ReadAllLines(prefs);
+            if(Selected!=null&&saved.Length>=2&&Selected.Source.Equals(saved[1],StringComparison.OrdinalIgnoreCase))Apply();
+        }catch{}
+        if(Active==null)Ui.WindowState=WindowState.Normal;
+    }
+    internal void Apply(){
+        var it=Selected;if(it==null)return;
+        if(it.Scene){int pid;if(Paper.Engine(out pid)==null){Tell("先启动 Wallpaper Engine，再应用场景。",true);return;}}
+        if(Win.Target()==IntPtr.Zero){Tell("请先打开 Codex 主窗口，再点应用。",true);return;}
+        Stop();
+        try{
+            Active=new Playback(new WindowInteropHelper(Ui).Handle);
+            Active.Layout(choice);Active.HideOnDrag=hideDrag.IsChecked==true;
+            Active.Start(it,Intensity);
+            Btn("Stop").IsEnabled=true;
+            Tick();if(Active!=null)clock.Start();
+        }catch(Exception e){Fail(e);}
+    }
+    void Fail(Exception error){Stop();Tell(error.Message,true);}
+    internal void Tick(){
+        if(Active==null)return;
+        try{
+            Active.Check();
+            var s=Active.Status;
+            Tell((s.Waiting&&s.Ready?"等待 Codex 窗口，打开后自动恢复":s.Hidden&&s.Handle!=IntPtr.Zero?
+                 "已暂隐，窗口还原后恢复":!s.Ready?"正在载入":!s.Paired&&!Active.Item.Scene?
+                 "正在显示（兼容模式）":"正在显示")+"   ·   "+Active.Item.Title);
+        }catch(Exception e){Fail(e);}
+    }
+    internal void Stop(){
+        clock.Stop();
+        if(Active!=null){
+            var prev=Active;
+            if(prev.Status.Ready)Save();
+            Active=null;prev.Dispose();
+        }
+        Btn("Stop").IsEnabled=false;
+    }
+    internal void Shutdown(){
+        if(done)return;done=true;previewTimer.Stop();Stop();motion.Close();
+    }
+}
+internal static class App {
+    [STAThread] static void Main(string[] args){
+        Win.DPI();
+        bool first;
+        using(Mutex mutex=new Mutex(true,@"Local\CodexPaper-AB325C77",out first)){
+            if(!first){MessageBox.Show("Codex Paper 已经打开，请在任务栏切回已有窗口。","Codex Paper");return;}
+            Panel panel=null;
+            try{
+                var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
+                panel=new Panel(true);
+                if(args.Length==1&&args[0]=="--resume"&&panel.Ui!=null){
+                    panel.Ui.ShowActivated=false;panel.Ui.WindowState=WindowState.Minimized;
+                    panel.Ui.Loaded+=delegate{panel.Resume();};
+                }
+                app.Run(panel.Ui);
+            }catch(Exception e){MessageBox.Show(e.Message,"Codex Paper",MessageBoxButton.OK,MessageBoxImage.Warning);}
+            finally{if(panel!=null)panel.Shutdown();mutex.ReleaseMutex();}
+        }
+    }
+}
+}
