@@ -1,4 +1,4 @@
-param([switch]$Test)
+param([switch]$Test, [string]$Video)
 
 $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
@@ -14,7 +14,11 @@ $flags = @('/nologo','/optimize+','/platform:x64','/codepage:65001',
     "/resource:$src\Main.xaml,Main.xaml",
     "/win32manifest:$src\Paper.manifest")
 $product = 'CodexPaper'
-if ($Test) {
+if ($Video) {
+    $target = Join-Path $bin 'VideoMotion.exe'
+    $flags += @('/target:exe','/main:CodexPaper.VideoMotion')
+    $files += (Join-Path $PSScriptRoot 'tests\VideoMotion.cs')
+} elseif ($Test) {
     $target = Join-Path $bin 'Regression.exe'
     $flags += @('/target:exe','/main:CodexPaper.Regression')
     $files += (Join-Path $PSScriptRoot 'tests\Regression.cs')
@@ -25,7 +29,10 @@ if ($Test) {
 & $compiler @flags "/out:$target" @files
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 Write-Output "Built $target"
-if ($Test) {
+if ($Video) {
+    & $target (Resolve-Path -LiteralPath $Video).Path
+    if ($LASTEXITCODE -ne 0) { throw 'Video motion check failed.' }
+} elseif ($Test) {
     & $target
     if ($LASTEXITCODE -ne 0) { throw 'Regression failed.' }
 }

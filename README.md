@@ -8,7 +8,7 @@
 
 Codex Paper 为 Windows 版 Codex 提供独立壁纸。拖入一张图片、一段视频，或从 Wallpaper Engine 中选取场景，壁纸就能跟随窗口移动和缩放。
 
-**2.4 新增登录自动恢复和托盘控制。** 勾选一次「登录后自动恢复」，以后登录 Windows，工具就会在托盘等待 Codex 打开。关闭选图面板后壁纸继续显示。
+**2.4.1 改进了动态壁纸的跟随表现。** 本地视频和引擎视频项目优先使用嵌入式播放。关闭选图面板后壁纸继续显示，勾选「登录后自动恢复」可在下次登录后自动等待 Codex 打开。
 
 ![银发龙娘狂拳突袭 · Codex Paper 2.4 自动铺满取景预览](docs/panel.png)
 
@@ -33,7 +33,7 @@ Codex Paper 为 Windows 版 Codex 提供独立壁纸。拖入一张图片、一�
 
 **构图随窗口变化。** 预览与实际壁纸共用 [Layout.cs](src/Layout.cs) 的裁切计算。自动铺满按原始比例缩放，在窗口变宽时为竖图下半部留出更多空间。默认焦点由画幅估算，可手动指定。
 
-**切换应用时保持稳定。** [Playback.cs](src/Playback.cs) 用独立 STA 线程处理壁纸显示。[Windows.cs](src/Windows.cs) 将本地图片和视频的透明窗口关联到 Codex，让系统在激活时维护层级。[Follow.cs](src/Follow.cs) 监听移动、层级变动和窗口生命周期，辅助校正遮挡位置。外部场景保留 Wallpaper Engine 的窗口管理方式。
+**切换应用时保持稳定。** [Playback.cs](src/Playback.cs) 用独立 STA 线程处理壁纸显示。[VideoFrame.cs](src/VideoFrame.cs) 将视频放在原生透明子窗口内，单纯移动时由 Windows 维持相对位置。图片和无法嵌入的视频采用独立叠层。[Follow.cs](src/Follow.cs) 监听窗口变化。外部场景保留 Wallpaper Engine 的窗口管理方式。
 
 **使用边界。** 这是独立的非官方工具。它使用可点击穿透的透明叠层，无需修改 Codex 安装文件。叠层也会影响文字对比度，长时间阅读可从 12%–16% 开始调节。窗口由系统分别合成，不能保证所有显卡、桌面切换或第三方场景都完全无闪烁。Codex 的打包结构或窗口类名变化也可能影响识别。
 
@@ -53,3 +53,5 @@ Set-Location CodexPaper
 使用 `.\Compile.ps1 -Test` 运行布局和跨进程窗口测试。需要交互式 Windows 桌面，测试期间会短暂切换两个纯色窗口。
 
 [完整操作说明与常见问题](docs/guide.md)
+
+可选的视频回归测试会在专用测试窗口检查嵌入、移动、缩放和最小化还原。传入一个本地 MP4 文件即可，命令为 `.\Compile.ps1 -Video '.\sample.mp4'`。

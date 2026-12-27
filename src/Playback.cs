@@ -8,7 +8,7 @@ namespace CodexPaper {
 internal sealed class Playback : IDisposable {
     internal sealed class State {
         internal readonly IntPtr Handle, Target;
-        internal readonly bool Ready, Hidden, Paired;
+        internal readonly bool Ready, Hidden, Paired, Embedded;
         internal bool Waiting { get { return Target == IntPtr.Zero; } }
         internal State(Layer layer) {
             if (layer == null) return;
@@ -17,6 +17,7 @@ internal sealed class Playback : IDisposable {
             Ready = layer.Ready;
             Hidden = layer.Hidden;
             Paired = layer.Paired;
+            Embedded = layer.Embedded;
         }
     }
 

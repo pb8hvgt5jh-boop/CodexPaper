@@ -18,7 +18,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle(CodexPaper.Product.Title)]
 [assembly: AssemblyDescription("Local wallpaper layer for " + CodexPaper.Product.Host)]
-[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyVersion("2.4.1.0")]
 namespace CodexPaper {
 internal sealed class Panel {
     internal readonly Window Ui;

@@ -28,7 +28,8 @@ internal static class Win {
     [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h,int index,int value);
     [DllImport("user32.dll")] internal static extern IntPtr GetWindow(IntPtr h,int cmd);
     [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr h,int cmd);
-    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect rect);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr h,out Rect rect);
+    [DllImport("user32.dll")] static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Pt origin,uint count);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Pt pt);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder b,int n);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] internal static extern IntPtr FindWindow(string cls,string title);
@@ -86,8 +87,8 @@ internal static class Win {
         return restorable;
     }
     // Only our overlay or the verified, uniquely named player is changed.
-    internal static void PassThrough(IntPtr h){
-        const int bits=0x080800a0; // NOACTIVATE, LAYERED, TOOLWINDOW, TRANSPARENT
+    internal static void PassThrough(IntPtr h,bool child=false){
+        int bits=0x08080020|(child?4:0x80);
         SetWindowLong(h,-20,(GetWindowLong(h,-20)&~0x40000)|bits);
         if((GetWindowLong(h,-20)&bits)!=bits)throw new Exception("无法设置鼠标穿透，已停止显示。");
     }
@@ -95,6 +96,29 @@ internal static class Win {
         int yes=1;
         DwmSetWindowAttribute(h,3,ref yes,4); // DWMWA_TRANSITIONS_FORCEDISABLED
     }
+    internal static bool FitChild(IntPtr layer, IntPtr target, Rect area)
+    {
+        // Measure the offset in parent coordinates in a single call. Two
+        // screen-coordinate reads could straddle a move and cause jitter.
+        if (GetAncestor(layer, 1) != target || !IsWindowVisible(target) || IsIconic(target))
+            return false;
+        Rect current;
+        if (!GetClientRect(layer, out current))
+            return false;
+        Pt origin = new Pt();
+        MapWindowPoints(layer, target, ref origin, 1);
+        bool anchored = origin.x == 0 && origin.y == 0;
+        bool sized = current.W == area.W && current.H == area.H;
+        bool first = GetWindow(target, 5) == layer;
+        bool visible = IsWindowVisible(layer);
+        if (anchored && sized && first && visible)
+            return true;
+        const uint NoSize = 1, NoMove = 2, NoZ = 4, NoActivate = 16, Show = 64;
+        uint flags = NoActivate | (anchored ? NoMove : 0) | (sized ? NoSize : 0)
+            | (first ? NoZ : 0) | (visible ? 0 : Show);
+        return SetWindowPos(layer, IntPtr.Zero, 0, 0, area.W, area.H, flags);
+    }
+
     internal static bool Place(IntPtr layer,IntPtr target,Rect dest){
         const uint NoSize=1,NoMove=2,NoZ=4,NoActivate=16,Show=64,NoOwnerZ=512;
         if(layer==IntPtr.Zero||target==IntPtr.Zero||layer==target)return false;
@@ -125,7 +149,9 @@ internal sealed class Layer:IDisposable {
     readonly Func<IntPtr> testHost;
     readonly bool pairWindows;
     IntPtr pairedWith;
-    internal bool Paired {get{return pairedWith!=IntPtr.Zero&&pairedWith==Target&&Win.GetWindow(Handle,4)==Target;}}
+    VideoFrame videoFrame;
+    internal bool Embedded {get{return videoFrame!=null;}}
+    internal bool Paired {get{return Embedded||(pairedWith!=IntPtr.Zero&&pairedWith==Target&&Win.GetWindow(Handle,4)==Target);}}
     internal Func<IntPtr> Locate {get{return testHost??Win.Target;}}
     internal Paper Item;
     internal Window canvas;
@@ -152,7 +178,7 @@ internal sealed class Layer:IDisposable {
         follower=null;
         dragging=false;
         placementMisses=0;
-        if(Target!=IntPtr.Zero)follower=new Follow(Target,Changed);
+        if(Target!=IntPtr.Zero)follower=new Follow(Target,Changed,Embedded);
     }
     // The app owns this transparent popup, never the Codex window. The OS can
     // keep it above its owner during activation, before WinEvents are delivered.
@@ -175,6 +201,13 @@ internal sealed class Layer:IDisposable {
             if(type==10)dragging=true;
             if(type==11)dragging=false;
             if(updating){if(follower!=null)follower.Recheck();return;}
+            if(type==0x800B&&!hidden&&!(dragging&&HideOnDrag)&&Embedded){
+                Win.Rect area;
+                if(Win.GetClientRect(Target,out area)&&area.W>=260&&area.H>=180){
+                    if(videoFrame.NeedsResize(area.W,area.H)&&OwnLayer())Position(area);
+                    return;
+                }
+            }
             if(type==0x800B&&!hidden&&!(dragging&&HideOnDrag)&&
                Win.Pid(Target)==targetPid&&Win.Visible(Target)&&OwnLayer()){
                 var r=Win.Bounds(Target);
@@ -192,11 +225,13 @@ internal sealed class Layer:IDisposable {
         }
     }
     bool OwnLayer(){
+        if(Embedded)return Handle==videoFrame.Handle&&Win.Pid(Handle)==layerPid&&videoFrame.Valid;
         return Handle!=IntPtr.Zero&&Win.Pid(Handle)==layerPid&&
             (Item.Scene?MyPlayer()==Handle:canvas!=null&&new WindowInteropHelper(canvas).Handle==Handle);
     }
     void Position(Win.Rect r){
-        if(!Win.Place(Handle,Target,r)){
+        bool ok=Embedded?Win.FitChild(Handle,Target,r)&&videoFrame.Resize(r.W,r.H):Win.Place(Handle,Target,r);
+        if(!ok){
             placementMisses++;
             if(!Win.Visible(Target)||placementMisses>=3)Conceal();
             if(follower!=null&&placementMisses<=3)follower.Recheck();
@@ -207,6 +242,7 @@ internal sealed class Layer:IDisposable {
         hidden=false;
     }
     void Bind(IntPtr next) {
+        if(Embedded&&next!=Target)CloseCanvas();
         Target=next;targetPid=Win.Pid(next);lastScanWindow=IntPtr.Zero;
         Pair(next);
         Watch();
@@ -254,12 +290,8 @@ internal sealed class Layer:IDisposable {
     }
     void CreateCanvas(){
             ready=false;start=DateTime.UtcNow;
-            canvas=new Window{Title=Product.Title+" Layer",WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,
-                ShowActivated=false,ShowInTaskbar=false,AllowsTransparency=true,Background=Brushes.Transparent,
-                Focusable=false,IsHitTestVisible=false,Left=-9000,Top=-9000,Width=480,Height=270,Opacity=0};
             View=new PaperView(Item.Video);
             View.Configure(Options);
-            canvas.Content=View;
             if(Item.Video){
                 movie=View.Movie;
                 var current=movie;
@@ -270,18 +302,29 @@ internal sealed class Layer:IDisposable {
                 View.SetImage(Paper.Picture(Item.Media,4096));
                 ready=true;
             }
-            Handle=new WindowInteropHelper(canvas).EnsureHandle();
-            layerPid=Win.Pid(Handle);
-            Win.PassThrough(Handle);
-            Win.DisableLayerAnimation(Handle);
-            canvas.Show();Win.PassThrough(Handle);
-            Pair(Target);
+            if(Item.Video&&pairWindows&&targetPid!=0&&Win.Pid(Target)==targetPid)
+                videoFrame=VideoFrame.Create(Target,View,strength);
+            if(Embedded){
+                Handle=videoFrame.Handle;
+                layerPid=Win.Pid(Handle);
+            }else{
+                canvas=new Window{Title=Product.Title+" Layer",WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,
+                    ShowActivated=false,ShowInTaskbar=false,AllowsTransparency=true,Background=Brushes.Transparent,
+                    Focusable=false,IsHitTestVisible=false,Left=-9000,Top=-9000,Width=480,Height=270,Opacity=0,Content=View};
+                Handle=new WindowInteropHelper(canvas).EnsureHandle();
+                layerPid=Win.Pid(Handle);
+                Win.PassThrough(Handle);
+                Win.DisableLayerAnimation(Handle);
+                canvas.Show();Win.PassThrough(Handle);
+                Pair(Target);
+            }
             if(movie!=null)View.SetVideo(Item.Media);
             hidden=false;
             SetIntensity(strength);
     }
     void CloseCanvas(){
         if(movie!=null){var old=movie;movie=null;old.Stop();old.Close();old.Source=null;}
+        if(Embedded){videoFrame.Dispose();videoFrame=null;Handle=IntPtr.Zero;}
         if(canvas!=null){
             Pair(IntPtr.Zero);
             var old=canvas;canvas=null;
@@ -298,7 +341,10 @@ internal sealed class Layer:IDisposable {
     }
     internal void SetIntensity(int alpha){
         strength=Math.Max(3,Math.Min(38,alpha));
-        if(canvas!=null)canvas.Opacity=strength/100.0;
+        if(Embedded){
+            if(videoFrame.Valid&&!videoFrame.SetAlpha(strength))throw new InvalidOperationException("无法设置视频透明度。");
+        }
+        else if(canvas!=null)canvas.Opacity=strength/100.0;
         else if(Handle!=IntPtr.Zero&&MyPlayer()==Handle&&!Win.SetLayeredWindowAttributes(Handle,0,(byte)Math.Round(strength*2.55),2))
              throw new Exception("场景无法设置透明度，已关闭。");
     }
