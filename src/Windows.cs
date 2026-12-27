@@ -56,7 +56,7 @@ internal static class Win {
         }
         return Bounds(h);
     }
-    internal static bool Codex(IntPtr h){
+    internal static bool IsHost(IntPtr h){
         if(h==IntPtr.Zero||GetWindow(h,4)!=IntPtr.Zero||(GetWindowLong(h,-20)&0x80)!=0)return false;
         // Ignore transient Chromium menus and frameless popups, even when large.
         int style=GetWindowLong(h,-16);
@@ -67,8 +67,8 @@ internal static class Win {
         try{using(Process proc=Process.GetProcessById(Pid(h))){
             string file=proc.MainModule.FileName;
             string app=Path.GetDirectoryName(file);
-            string pkg=Path.GetFileName(Path.GetDirectoryName(app));
             string exe=Path.GetFileName(file).ToLowerInvariant();
+            string pkg=Path.GetFileName(Path.GetDirectoryName(app));
             return Path.GetFileName(app).Equals("app",StringComparison.OrdinalIgnoreCase) &&
               pkg.StartsWith("OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)&&pkg.EndsWith("__2p2nqsd0c76g0",StringComparison.OrdinalIgnoreCase)
               &&(exe=="chatgpt.exe"||exe=="codex.exe");
@@ -77,11 +77,11 @@ internal static class Win {
     internal static IntPtr Target(){
         IntPtr found=IntPtr.Zero,restorable=IntPtr.Zero;
         EnumWindows(delegate(IntPtr h,IntPtr l){
-            if(Visible(h)&&Codex(h)){found=h;return false;}return true;
+            if(Visible(h)&&IsHost(h)){found=h;return false;}return true;
         },IntPtr.Zero);
         if(found!=IntPtr.Zero)return found;
         EnumWindows(delegate(IntPtr h,IntPtr l){
-            if(IsIconic(h)&&IsWindowVisible(h)&&Codex(h)){restorable=h;return false;}return true;
+            if(IsIconic(h)&&IsWindowVisible(h)&&IsHost(h)){restorable=h;return false;}return true;
         },IntPtr.Zero);
         return restorable;
     }
@@ -215,7 +215,7 @@ internal sealed class Layer:IDisposable {
         bool current=Target!=IntPtr.Zero&&targetPid!=0&&Win.Pid(Target)==targetPid;
         if(fg!=lastScanWindow){
             lastScanWindow=fg;
-            if(testHost==null&&fg!=IntPtr.Zero&&fg!=Target&&fg!=panel&&fg!=Handle&&Win.Visible(fg)&&Win.Codex(fg)){
+            if(testHost==null&&fg!=IntPtr.Zero&&fg!=Target&&fg!=panel&&fg!=Handle&&Win.Visible(fg)&&Win.IsHost(fg)){
                 Bind(fg);
                 return true;
             }
@@ -242,19 +242,19 @@ internal sealed class Layer:IDisposable {
     internal void Start(Paper it,int alpha) {
         Item=it; strength=alpha; start=DateTime.UtcNow;
         Target=Locate();targetPid=Win.Pid(Target);
-        if(Target==IntPtr.Zero)throw new Exception("请先打开 Codex 主窗口，再点应用。");
+        if(Target==IntPtr.Zero)throw new Exception("请先打开 "+Product.Host+" 主窗口，再点应用。");
         if(it.Scene){
             exe=Paper.Engine(out enginePid);
             if(exe==null)throw new Exception("请先启动 Wallpaper Engine，再应用场景。");
             var r=Win.DesignBounds(Target);
-            name="CodexPaper-"+Guid.NewGuid().ToString("N");
+            name=Product.Id+"-"+Guid.NewGuid().ToString("N");
             InvokeEngine("-control openWallpaper -file \""+it.Source+"\" -playInWindow \""+name+"\" -width "+Math.Max(320,r.W-16)+" -height "+Math.Max(180,r.H-39)+" -x "+Math.Max(0,r.L)+" -y "+Math.Max(0,r.T)+" -borderless");
         }else CreateCanvas();
         Watch();Update();
     }
     void CreateCanvas(){
             ready=false;start=DateTime.UtcNow;
-            canvas=new Window{Title="Codex Paper Layer",WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,
+            canvas=new Window{Title=Product.Title+" Layer",WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,
                 ShowActivated=false,ShowInTaskbar=false,AllowsTransparency=true,Background=Brushes.Transparent,
                 Focusable=false,IsHitTestVisible=false,Left=-9000,Top=-9000,Width=480,Height=270,Opacity=0};
             View=new PaperView(Item.Video);

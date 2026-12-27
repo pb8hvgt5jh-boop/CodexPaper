@@ -10,15 +10,16 @@ $bin = Join-Path $PSScriptRoot 'bin'
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.cs' -File | Sort-Object Name | Select-Object -ExpandProperty FullName)
 $flags = @('/nologo','/optimize+','/platform:x64','/codepage:65001',
     "/lib:$framework\WPF",
-    '/reference:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,System.Web.Extensions.dll',
+    '/reference:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,System.Web.Extensions.dll,System.Windows.Forms.dll,System.Drawing.dll',
     "/resource:$src\Main.xaml,Main.xaml",
     "/win32manifest:$src\Paper.manifest")
+$product = 'CodexPaper'
 if ($Test) {
     $target = Join-Path $bin 'Regression.exe'
     $flags += @('/target:exe','/main:CodexPaper.Regression')
     $files += (Join-Path $PSScriptRoot 'tests\Regression.cs')
 } else {
-    $target = Join-Path $bin 'CodexPaper.exe'
+    $target = Join-Path $bin "$product.exe"
     $flags += '/target:winexe'
 }
 & $compiler @flags "/out:$target" @files

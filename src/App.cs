@@ -16,9 +16,9 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Codex Paper")]
-[assembly: AssemblyDescription("Local wallpaper layer for the Windows Codex app")]
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyTitle(CodexPaper.Product.Title)]
+[assembly: AssemblyDescription("Local wallpaper layer for " + CodexPaper.Product.Host)]
+[assembly: AssemblyVersion("2.4.0.0")]
 namespace CodexPaper {
 internal sealed class Panel {
     internal readonly Window Ui;
@@ -41,7 +41,12 @@ internal sealed class Panel {
     LayoutOptions prior;
     internal Playback Active;
     bool showOriginal,clean,persist,done;
-    readonly string prefs=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"CodexPaper.local.txt");
+    readonly string prefs=Product.Preferences;
+    bool dirty;
+    readonly Stopwatch edits = new Stopwatch();
+    internal event Action ManualChange;
+    internal event Action<string> Error;
+    internal string SavedSource { get { return recent; } }
     T Find<T>(string key) where T:class {return Ui.FindName(key) as T;}
     Button Btn(string id){return Find<Button>(id);}
     TextBlock Txt(string id){return Find<TextBlock>(id);}
@@ -49,12 +54,16 @@ internal sealed class Panel {
     int Intensity{get{return (int)Math.Round(level.Value);}}
     internal Panel(bool localSettings){
         persist=localSettings;
-        using (Stream data=Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
-            Ui=(Window)XamlReader.Load(data);
+        using (var reader=new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml")))
+            Ui=(Window)XamlReader.Parse(reader.ReadToEnd().Replace("Codex",Product.Host));
         Ui.SourceInitialized+=delegate{int d=1;Win.DwmSetWindowAttribute(new WindowInteropHelper(Ui).Handle,20,ref d,4);};
         Ui.Closed+=delegate{Shutdown();};
         Ui.StateChanged+=delegate{if(Ui.WindowState==WindowState.Minimized)motion.Pause();else if(Ui.IsActive&&motion.Source!=null)motion.Play();};
         Ui.Deactivated+=delegate{if(motion.Source!=null)motion.Pause();};
+        Ui.IsVisibleChanged+=delegate{
+            if(Ui.IsVisible)previewTimer.Start();
+            else{previewTimer.Stop();if(motion.Source!=null)motion.Pause();}
+        };
         Ui.Activated+=delegate{if(motion.Source!=null)motion.Play();};
         Ui.PreviewDragOver+=delegate(object o,DragEventArgs e){e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;};
         Ui.Drop+=delegate(object o,DragEventArgs e){var files=e.Data.GetData(DataFormats.FileDrop) as string[];if(files!=null&&files.Length>0)Import(files[0]);};
@@ -93,7 +102,16 @@ internal sealed class Panel {
         Btn("Cover").Click+=delegate{Mode(Framing.Cover);};
         Btn("Soft").Click+=delegate{Mode(Framing.Soft);};
         Btn("Reset").Click+=delegate{Mode(choice.Mode);};
-        hideDrag.Click+=delegate{if(Active!=null)Active.HideOnDrag=hideDrag.IsChecked==true;};
+        hideDrag.Click+=delegate{if(Active!=null){Active.HideOnDrag=hideDrag.IsChecked==true;MarkDirty();}};
+        var autoStart=Find<CheckBox>("AutoStart");
+        autoStart.IsChecked=Product.AutoStart;
+        autoStart.Click+=delegate{
+            try{Product.AutoStart=autoStart.IsChecked==true;}
+            catch(Exception ex){
+                autoStart.IsChecked=Product.AutoStart;
+                MessageBox.Show(Ui,ex.Message,Product.Title,MessageBoxButton.OK,MessageBoxImage.Warning);
+            }
+        };
         motion.MediaEnded+=delegate{motion.Position=TimeSpan.Zero;if(Ui.IsActive)motion.Play();};
         motion.MediaFailed+=delegate{Txt("Detail").Text="视频预览失败，请选用 H.264 编码的 MP4。";};
         personal=localSettings?Paper.Scan(false):new List<Paper>();presets=Paper.Scan(true);
@@ -103,7 +121,7 @@ internal sealed class Panel {
         };
         level.ValueChanged+=delegate{
             PaintPreview();
-            if(Active!=null)try{Active.SetIntensity(Intensity);}catch(Exception ex){Fail(ex);}
+            if(Active!=null)try{Active.SetIntensity(Intensity);MarkDirty();}catch(Exception ex){Fail(ex);}
         };
         Btn("Reveal").Click+=delegate{showOriginal=!showOriginal;PaintPreview();};
         Btn("Clean").Click+=delegate{if(showOriginal)showOriginal=false;clean=!clean;PaintPreview();};
@@ -115,10 +133,10 @@ internal sealed class Panel {
                 Filter="图片、视频和 Wallpaper Engine 场景|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.m4v;*.wmv;project.json;scene.pkg|图片|*.jpg;*.jpeg;*.png;*.bmp|视频|*.mp4;*.m4v;*.wmv|Wallpaper Engine 项目|project.json;scene.pkg"};
             if(select.ShowDialog(Ui)==true)Import(select.FileName);
         };
-        Btn("Stop").Click+=delegate{Stop();Tell("已移除壁纸");};
+        Btn("Stop").Click+=delegate{Remove();};
         clock.Tick+=delegate{Tick();};
         Ui.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
-            if(e.Key==Key.Escape && Active!=null){Stop();Tell("已移除壁纸");e.Handled=true;}
+            if(e.Key==Key.Escape && Btn("Stop").IsEnabled){Remove();e.Handled=true;}
         };
         Paper saved=null;
         if(persist && File.Exists(prefs))try{
@@ -127,6 +145,7 @@ internal sealed class Panel {
             if(lines.Length>=2){
                 saved=personal.Concat(presets).FirstOrDefault(t=>t.Source.Equals(lines[1],StringComparison.OrdinalIgnoreCase));
                 if(saved==null){saved=Paper.Open(lines[1],"本地");personal.Insert(0,saved);}
+                recent=saved.Source;
                 if(!saved.Video&&!saved.Scene)localImage=saved.Source;
                 else if(lines.Length>=7&&!String.IsNullOrWhiteSpace(lines[6]))try{
                     var lastImage=Paper.Open(lines[6],"本地");
@@ -137,7 +156,6 @@ internal sealed class Panel {
                 }catch{}
                 int mode;
                 if(lines.Length>=6&&int.TryParse(lines[2],out mode)&&mode>=0&&mode<=3){
-                    recent=saved.Source;
                     prior=new LayoutOptions{Mode=(Framing)mode,X=ReadAnchor(lines[3]),Y=ReadAnchor(lines[4])};
                     double z;
                     if(lines.Length>=8&&double.TryParse(lines[7],NumberStyles.Float,CultureInfo.InvariantCulture,out z)&&z>=1&&z<=1.8)prior.Zoom=z;
@@ -190,7 +208,7 @@ internal sealed class Panel {
         preview.Width=Math.Min(w,h*aspect);preview.Height=Math.Min(h,w/aspect);
         string size=winH>0?winW+" × "+winH:"未检测到窗口";
         bool canPin=Selected!=null&&!Selected.Scene;
-        Txt("Dims").Text=showOriginal?"点击原图选择焦点":"Codex   "+size+(!canPin?"":choice.Mode==Framing.Auto?"   ·   缩放 "+Math.Round(100*choice.Zoom)+"%":"   ·   拖动预览调整位置");
+        Txt("Dims").Text=showOriginal?"点击原图选择焦点":Product.Host+"   "+size+(!canPin?"":choice.Mode==Framing.Auto?"   ·   缩放 "+Math.Round(100*choice.Zoom)+"%":"   ·   拖动预览调整位置");
         Find<Canvas>("PinLayer").Visibility=showOriginal&&canPin?Visibility.Visible:Visibility.Collapsed;
         if(showOriginal&&canPin&&sample.SourceH>0){
             Point pin=choice.Mode==Framing.Auto?choice.Focus(sample.SourceW/sample.SourceH):new Point(.5,.5);
@@ -213,7 +231,7 @@ internal sealed class Panel {
     void Mode(Framing m){choice.Mode=m;choice.Reset();showOriginal=false;PaintPreview();Reframe();}
     void Reframe(){
         sample.Configure(showOriginal?new LayoutOptions{Mode=Framing.Fit}:choice);
-        if(Active!=null&&Selected!=null&&Active.Item.Source==Selected.Source)Active.Layout(choice);
+        if(Active!=null&&Selected!=null&&Active.Item.Source==Selected.Source){Active.Layout(choice);MarkDirty();}
     }
     void Preview(){
         motion.Close();motion.Source=null;sample.SetImage(null);showOriginal=false;clean=false;
@@ -250,7 +268,7 @@ internal sealed class Panel {
             it.Scene?"场景由 Wallpaper Engine 自行取景，预览仅显示封面。":
             showOriginal?"点一下想保留的位置，例如人物的眼睛。窗口改变时会自动重新取景。":
             choice.Mode==Framing.Cover?"铺满窗口，超出部分会被裁切。拖动预览选择要保留的区域。":
-            choice.Mode==Framing.Fit?"等比显示完整画面，留白处保留 Codex 原色。":
+            choice.Mode==Framing.Fit?"等比显示完整画面，留白处保留 "+Product.Host+" 原色。":
             choice.Mode==Framing.Soft?"保留完整画面。宽屏中的竖图自动靠右，静态图边缘柔和过渡。":
             "拖动预览平移，滚轮缩放。点「原图定焦」可指定要保留的主体。";
         preview.Cursor=it==null||it.Scene?Cursors.Arrow:showOriginal?Cursors.Cross:Cursors.SizeAll;
@@ -262,41 +280,74 @@ internal sealed class Panel {
         status.Text=text;status.ToolTip=text;
         status.Foreground=error?new SolidColorBrush(Color.FromRgb(255,181,142)):(Brush)Ui.Resources["Mint"];
     }
+    void MarkDirty(){
+        dirty=true;
+        edits.Restart();
+    }
     void Save(){
         if(Active==null)return;
+        dirty=false;
         recent=Active.Item.Source;prior=Active.Options.Copy();
         if(!Active.Item.Video&&!Active.Item.Scene)localImage=recent;
-        if(persist)try{File.WriteAllLines(prefs,new[]{Intensity.ToString(),recent,((int)prior.Mode).ToString(),
+        if(persist)try{Product.WriteSettings(new[]{Intensity.ToString(),recent,((int)prior.Mode).ToString(),
             prior.X.ToString("R",CultureInfo.InvariantCulture),prior.Y.ToString("R",CultureInfo.InvariantCulture),
-            hideDrag.IsChecked==true?"1":"0",localImage??"",prior.Zoom.ToString("R",CultureInfo.InvariantCulture)},Encoding.UTF8);}catch{}
+            hideDrag.IsChecked==true?"1":"0",localImage??"",prior.Zoom.ToString("R",CultureInfo.InvariantCulture)});}
+        catch{if(Error!=null)Error("壁纸设置保存失败，请检查程序目录写入权限。");}
     }
-    internal void Resume(){
+    internal void Waiting(){
+        Tell("等待 "+Product.Host+" 窗口或壁纸引擎，准备好后自动恢复");
+        Btn("Stop").IsEnabled=true;
+    }
+    internal void Remove(){
+        if(ManualChange!=null)ManualChange();
+        Stop();
         try{
-            var saved=File.ReadAllLines(prefs);
-            if(Selected!=null&&saved.Length>=2&&Selected.Source.Equals(saved[1],StringComparison.OrdinalIgnoreCase))Apply();
-        }catch{}
-        if(Active==null)Ui.WindowState=WindowState.Normal;
+            if(persist && File.Exists(prefs)){
+                var lines=File.ReadAllLines(prefs).Take(8).ToList();
+                while(lines.Count<8)lines.Add("");
+                lines.Add("paused");
+                Product.WriteSettings(lines.ToArray());
+            }
+            Tell("已移除壁纸，重新应用后恢复自动显示");
+        }catch{Tell("本次已移除，未能保存暂停状态",true);}
+    }
+    internal bool Resume(){
+        var saved=personal.Concat(presets).FirstOrDefault(p=>p.Source==recent);
+        if(saved==null)return false;
+        int pid;
+        if(Win.Target()==IntPtr.Zero||(saved.Scene&&Paper.Engine(out pid)==null)){
+            Waiting();
+            return false;
+        }
+        Start(saved,prior??new LayoutOptions());
+        return true;
     }
     internal void Apply(){
         var it=Selected;if(it==null)return;
         if(it.Scene){int pid;if(Paper.Engine(out pid)==null){Tell("先启动 Wallpaper Engine，再应用场景。",true);return;}}
-        if(Win.Target()==IntPtr.Zero){Tell("请先打开 Codex 主窗口，再点应用。",true);return;}
+        if(Win.Target()==IntPtr.Zero){Tell("请先打开 "+Product.Host+" 主窗口，再点应用。",true);return;}
+        if(ManualChange!=null)ManualChange();
+        Start(it,choice);
+    }
+    void Start(Paper it,LayoutOptions framing){
         Stop();
         try{
-            Active=new Playback(new WindowInteropHelper(Ui).Handle);
-            Active.Layout(choice);Active.HideOnDrag=hideDrag.IsChecked==true;
+            Active=new Playback(new WindowInteropHelper(Ui).EnsureHandle());
+            Active.Layout(framing);Active.HideOnDrag=hideDrag.IsChecked==true;
             Active.Start(it,Intensity);
+            MarkDirty();
             Btn("Stop").IsEnabled=true;
             Tick();if(Active!=null)clock.Start();
         }catch(Exception e){Fail(e);}
     }
-    void Fail(Exception error){Stop();Tell(error.Message,true);}
+    void Fail(Exception error){Stop();Tell(error.Message,true);if(Error!=null)Error(error.Message);}
     internal void Tick(){
         if(Active==null)return;
         try{
             Active.Check();
             var s=Active.Status;
-            Tell((s.Waiting&&s.Ready?"等待 Codex 窗口，打开后自动恢复":s.Hidden&&s.Handle!=IntPtr.Zero?
+            if(dirty&&s.Ready&&edits.ElapsedMilliseconds>=450)Save();
+            Tell((s.Waiting&&s.Ready?"等待 "+Product.Host+" 窗口，打开后自动恢复":s.Hidden&&s.Handle!=IntPtr.Zero?
                  "已暂隐，窗口还原后恢复":!s.Ready?"正在载入":!s.Paired&&!Active.Item.Scene?
                  "正在显示（兼容模式）":"正在显示")+"   ·   "+Active.Item.Title);
         }catch(Exception e){Fail(e);}
@@ -318,19 +369,23 @@ internal static class App {
     [STAThread] static void Main(string[] args){
         Win.DPI();
         bool first;
-        using(Mutex mutex=new Mutex(true,@"Local\CodexPaper-AB325C77",out first)){
-            if(!first){MessageBox.Show("Codex Paper 已经打开，请在任务栏切回已有窗口。","Codex Paper");return;}
-            Panel panel=null;
+        bool background=args.Length==1&&args[0]=="--background";
+        bool resume=args.Length==1&&args[0]=="--resume";
+        using(var show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\"+Product.Id+"-ShowPanel"))
+        using(Mutex mutex=new Mutex(true,@"Local\"+Product.Id+"-AB325C77",out first)){
+            if(!first){
+                if(!background&&!resume)show.Set();
+                return;
+            }
             try{
-                var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
-                panel=new Panel(true);
-                if(args.Length==1&&args[0]=="--resume"&&panel.Ui!=null){
-                    panel.Ui.ShowActivated=false;panel.Ui.WindowState=WindowState.Minimized;
-                    panel.Ui.Loaded+=delegate{panel.Resume();};
+                var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+                using(var tray=new TrayHost(app,show)){
+                    app.Startup+=delegate{tray.Start(background,resume);};
+                    app.Run();
                 }
-                app.Run(panel.Ui);
-            }catch(Exception e){MessageBox.Show(e.Message,"Codex Paper",MessageBoxButton.OK,MessageBoxImage.Warning);}
-            finally{if(panel!=null)panel.Shutdown();mutex.ReleaseMutex();}
+            }catch(Exception e){
+                if(!background)MessageBox.Show(e.Message,Product.Title,MessageBoxButton.OK,MessageBoxImage.Warning);
+            }finally{mutex.ReleaseMutex();}
         }
     }
 }

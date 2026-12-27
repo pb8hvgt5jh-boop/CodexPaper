@@ -1,17 +1,27 @@
-# Codex Paper
+![Codex Paper · 为 Codex 换一张壁纸](docs/cover.png)
 
-给 Windows 版 Codex 单独换一张壁纸。支持本地图片、静音循环视频和 Wallpaper Engine 场景，桌面壁纸照常使用。
+<p align="center">
+  <a href="https://github.com/pb8hvgt5jh-boop/CodexPaper/releases/latest"><strong>下载 Windows x64 便携版</strong></a>　·　
+  <a href="docs/guide.md">使用说明</a>　·　
+  <a href="docs/testing.md">窗口切换测试</a>
+</p>
 
-[下载 Windows x64 便携版](https://github.com/pb8hvgt5jh-boop/CodexPaper/releases/latest)　·　[使用说明](docs/guide.md)　·　[窗口切换测试](docs/testing.md)
+Codex Paper 为 Windows 版 Codex 提供独立壁纸。拖入一张图片、一段视频，或从 Wallpaper Engine 中选取场景，壁纸就能跟随窗口移动和缩放。
 
-![Codex Paper 选图面板，使用潮汐之夜示例展示自动铺满与原图定焦](docs/panel.png)
+**2.4 新增登录自动恢复和托盘控制。** 勾选一次「登录后自动恢复」，以后登录 Windows，工具就会在托盘等待 Codex 打开。关闭选图面板后壁纸继续显示。
+
+![银发龙娘狂拳突袭 · Codex Paper 2.4 自动铺满取景预览](docs/panel.png)
+
+<p align="center"><sub>展示壁纸《银发龙娘狂拳突袭》 · 便携包内含三张山景示例</sub></p>
 
 ## 快速开始
 
 1. 打开 Microsoft Store 版 Codex。解压便携版，双击 `CodexPaper.exe`。
 2. 拖入一张图片，或点击「导入文件」。可以先试试 [潮汐之夜](examples/潮汐之夜.png)、[雾紫山谷](examples/雾紫山谷.png) 和 [琥珀落日](examples/琥珀落日.png)。
 3. 如果人物在宽屏上被裁掉，点击「原图定焦」，在眼睛附近点一下。拖动预览可平移，滚轮可缩放。
-4. 点击「应用到 Codex」，把面板最小化。随时回到面板按 Esc 移除壁纸，或直接退出工具。
+4. 点击「应用到 Codex」，按 × 将面板收至托盘。双击薄荷绿色的叠层图标重新选图，右键可以退出。按 Esc 移除壁纸后，工具会记住暂停状态。
+
+从 2.3 升级时，先退出旧版，再将新版程序解压到原目录。保留同目录下的 `CodexPaper.local.txt`，即可沿用之前的素材和取景设置。
 
 | 素材 | 支持方式 |
 | --- | --- |
